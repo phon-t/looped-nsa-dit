@@ -515,10 +515,14 @@ def update_ema(ema_model: nn.Module, model: nn.Module, decay: float = 0.995) -> 
         p_ema.lerp_(p, 1.0 - decay)
 
 
-def save_compact_checkpoint(model: nn.Module, args: argparse.Namespace, out_path: str) -> None:
+def save_compact_checkpoint(model: nn.Module, args: argparse.Namespace, out_path: str, step: int = 0) -> None:
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     fp16_state = {k: v.detach().cpu().half() for k, v in model.state_dict().items()}
-    torch.save({"config": vars(args), "state_dict_fp16": fp16_state}, out_path)
+    # Write to a temp file then rename, so a runtime dying mid-write never
+    # leaves a half-written checkpoint behind.
+    tmp_path = out_path + ".tmp"
+    torch.save({"config": vars(args), "step": step, "state_dict_fp16": fp16_state}, tmp_path)
+    os.replace(tmp_path, out_path)
     mb = os.path.getsize(out_path) / (1024 * 1024)
     print(f"Saved compact FP16 checkpoint to {out_path} ({mb:.2f} MB)")
 
@@ -542,6 +546,8 @@ def main() -> None:
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable gradient checkpointing across loops")
     ap.add_argument("--sample-every", type=int, default=500)
+    ap.add_argument("--save-every", type=int, default=500, help="Save a resume checkpoint every N steps (0 = only at the end)")
+    ap.add_argument("--resume", type=str, default="", help="Path to a looped_*_dit_latest.pt checkpoint to resume training from")
     ap.add_argument("--out-dir", type=str, default="runs/looped_nsa_dit")
     args = ap.parse_args()
 
@@ -563,6 +569,18 @@ def main() -> None:
     ).to(device)
     ema_model = copy.deepcopy(model).eval()
 
+    start_step = 0
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
+        fp16_state = ckpt["state_dict_fp16"]
+        # Params are fp32; load_state_dict casts the fp16 weights up.
+        model.load_state_dict({k: v.float() for k, v in fp16_state.items()})
+        ema_model = copy.deepcopy(model).eval()
+        start_step = int(ckpt.get("step", 0))
+        # Optimizer restarts fresh on resume (weights + step are restored;
+        # optimizer state is not saved).
+        print(f"Resumed from {args.resume} at step {start_step}")
+
     n_params = sum(p.numel() for p in model.parameters())
     grid = args.img_size // args.patch_size
     print(
@@ -576,7 +594,7 @@ def main() -> None:
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01, betas=(0.9, 0.95))
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
-    step = 0
+    step = start_step
     t0 = time.time()
     while step < args.steps:
         for batch in loader:
@@ -610,7 +628,10 @@ def main() -> None:
                 samples = sample_euler(ema_model, n=min(16, max(4, args.batch_size)), img_size=args.img_size, device=device)
                 save_image_grid(samples, os.path.join(args.out_dir, f"samples_step_{step:05d}.png"))
 
-    save_compact_checkpoint(ema_model, args, os.path.join(args.out_dir, f"looped_{args.attn}_dit_fp16.pt"))
+            if args.save_every > 0 and step % args.save_every == 0:
+                save_compact_checkpoint(ema_model, args, os.path.join(args.out_dir, f"looped_{args.attn}_dit_latest.pt"), step=step)
+
+    save_compact_checkpoint(ema_model, args, os.path.join(args.out_dir, f"looped_{args.attn}_dit_fp16.pt"), step=args.steps)
 
 
 if __name__ == "__main__":
