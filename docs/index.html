@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Looped NSA DiT — Anime Face Generator</title>
+<meta name="description" content="Generate anime faces in your browser with a 6M-parameter Looped Flow-Matching DiT using DeepSeek-style Native Sparse Attention. Runs fully on-device via ONNX.">
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px 16px 48px;
+         background: #fafafa; color: #1a1a1a; line-height: 1.5; }
+  @media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } .card { background: #1c1c1c !important; border-color: #333 !important; } }
+  main { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  .sub { opacity: .75; margin: 0 0 20px; }
+  .card { background: #fff; border: 1px solid #e2e2e2; border-radius: 16px; padding: 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 16px; }
+  label { font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+  select, input { font-size: 15px; padding: 8px 10px; border-radius: 8px; border: 1px solid #bbb; background: inherit; color: inherit; }
+  button { font-size: 16px; font-weight: 600; padding: 10px 22px; border: 0; border-radius: 10px;
+           background: #1a1a1a; color: #fff; cursor: pointer; }
+  @media (prefers-color-scheme: dark) { button { background: #eee; color: #111; } }
+  button:disabled { opacity: .45; cursor: wait; }
+  #status { font-size: 14px; opacity: .8; min-height: 21px; margin: 8px 0 0; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 10px; margin-top: 16px; }
+  #grid figure { margin: 0; }
+  #grid canvas { width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: 10px; display: block; background: #8883; }
+  #grid a { font-size: 13px; }
+  .note { font-size: 14px; opacity: .75; margin-top: 20px; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Looped NSA DiT</h1>
+  <p class="sub">Anime face generator — a ~6M-parameter looped flow-matching
+  Diffusion Transformer with DeepSeek-style Native Sparse Attention, trained
+  from scratch on 21,551 anime faces. Generation runs entirely in your
+  browser; nothing is uploaded.</p>
+
+  <div class="card">
+    <div class="controls">
+      <label>Faces
+        <select id="count"><option>1</option><option>4</option><option selected>9</option><option>16</option></select>
+      </label>
+      <label>Steps (quality)
+        <select id="steps"><option>12</option><option selected>24</option><option>40</option><option>80</option></select>
+      </label>
+      <label>Seed (blank = random)
+        <input id="seed" type="number" placeholder="random" style="width:120px">
+      </label>
+      <button id="go">Generate</button>
+    </div>
+    <p id="status">First run downloads the model (~24 MB), then it's cached.</p>
+    <div id="grid"></div>
+  </div>
+
+  <p class="note">64×64 output is soft and painterly; eyes and mouths are
+  sometimes mismatched. Small research model, not a production generator.
+  Code, weights and training notebook:
+  <a href="https://github.com/phon-t/looped-nsa-dit">github.com/phon-t/looped-nsa-dit</a>.</p>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let session = null;
+
+// Small seeded RNG (mulberry32) + Box-Muller gaussian
+function makeRng(seed) {
+  let a = seed >>> 0;
+  const rand = () => { a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  let spare = null;
+  return () => {
+    if (spare !== null) { const v = spare; spare = null; return v; }
+    let u = 0, v = 0, s = 0;
+    do { u = rand() * 2 - 1; v = rand() * 2 - 1; s = u * u + v * v; } while (s >= 1 || s === 0);
+    const m = Math.sqrt(-2 * Math.log(s) / s);
+    spare = v * m; return u * m;
+  };
+}
+
+async function loadModel() {
+  if (session) return session;
+  $('status').textContent = 'Loading model…';
+  ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 1);
+  session = await ort.InferenceSession.create('model.onnx', { executionProviders: ['wasm'] });
+  return session;
+}
+
+async function generate() {
+  const btn = $('go'); btn.disabled = true;
+  try {
+    const sess = await loadModel();
+    const n = parseInt($('count').value), steps = parseInt($('steps').value);
+    const seedVal = $('seed').value === '' ? Math.floor(Math.random() * 1e9) : parseInt($('seed').value);
+    const gauss = makeRng(seedVal);
+    const size = 3 * 64 * 64;
+    let x = new Float32Array(n * size);
+    for (let i = 0; i < x.length; i++) x[i] = gauss();
+    const t0 = performance.now();
+    for (let i = 0; i < steps; i++) {
+      const tc = 1 - i / steps, dt = -1 / steps;
+      $('status').textContent = `Generating… step ${i + 1}/${steps} (seed ${seedVal})`;
+      const feeds = {
+        x: new ort.Tensor('float32', x, [n, 3, 64, 64]),
+        t: new ort.Tensor('float32', new Float32Array(n).fill(tc), [n])
+      };
+      const out = await sess.run(feeds);
+      const v = out.v.data;
+      for (let j = 0; j < x.length; j++) x[j] += dt * v[j];
+    }
+    const grid = $('grid'); grid.innerHTML = '';
+    for (let k = 0; k < n; k++) {
+      const c = document.createElement('canvas'); c.width = c.height = 64;
+      const ctx = c.getContext('2d'); const img = ctx.createImageData(64, 64);
+      for (let p = 0; p < 64 * 64; p++) {
+        for (let ch = 0; ch < 3; ch++) {
+          const val = x[k * size + ch * 4096 + p];
+          img.data[p * 4 + ch] = Math.round((Math.max(-1, Math.min(1, val)) + 1) * 127.5);
+        }
+        img.data[p * 4 + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      const fig = document.createElement('figure'); fig.appendChild(c);
+      const a = document.createElement('a');
+      a.textContent = 'Download PNG'; a.download = `anime-face-${seedVal}-${k}.png`;
+      a.href = c.toDataURL('image/png'); fig.appendChild(a);
+      grid.appendChild(fig);
+    }
+    $('status').textContent = `Done — ${n} face(s), ${steps} steps, seed ${seedVal}, ${((performance.now() - t0) / 1000).toFixed(1)}s on your device.`;
+  } catch (e) {
+    $('status').textContent = 'Something failed: ' + e.message;
+  } finally { btn.disabled = false; }
+}
+$('go').addEventListener('click', generate);
+</script>
+</body>
+</html>
