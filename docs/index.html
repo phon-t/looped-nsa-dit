@@ -42,7 +42,7 @@
   <div class="card">
     <div class="controls">
       <label>Faces
-        <select id="count"><option>1</option><option>4</option><option selected>9</option><option>16</option></select>
+        <select id="count"><option>1</option><option selected>4</option><option>9</option><option>16</option></select>
       </label>
       <label>Steps (quality)
         <select id="steps"><option>12</option><option selected>24</option><option>40</option><option>80</option></select>
@@ -62,7 +62,7 @@
   <a href="https://github.com/phon-t/looped-nsa-dit">github.com/phon-t/looped-nsa-dit</a>.</p>
 </main>
 
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 let session = null;
@@ -88,7 +88,13 @@ async function loadModel() {
   if (session) return session;
   $('status').textContent = 'Loading model…';
   ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 1);
-  session = await ort.InferenceSession.create('model.onnx', { executionProviders: ['wasm'] });
+  try {
+    session = await ort.InferenceSession.create('model.onnx', { executionProviders: ['webgpu'] });
+    $('status').textContent = 'Model loaded (GPU).';
+  } catch (e) {
+    session = await ort.InferenceSession.create('model.onnx', { executionProviders: ['wasm'] });
+    $('status').textContent = 'Model loaded (CPU — slower; 24 steps recommended on phones).';
+  }
   return session;
 }
 
@@ -105,7 +111,7 @@ async function generate() {
     const t0 = performance.now();
     for (let i = 0; i < steps; i++) {
       const tc = 1 - i / steps, dt = -1 / steps;
-      $('status').textContent = `Generating… step ${i + 1}/${steps} (seed ${seedVal})`;
+      $('status').textContent = `Generating… step ${i + 1}/${steps} (seed ${seedVal}, ${((performance.now()-t0)/1000).toFixed(0)}s)`;
       const feeds = {
         x: new ort.Tensor('float32', x, [n, 3, 64, 64]),
         t: new ort.Tensor('float32', new Float32Array(n).fill(tc), [n])
